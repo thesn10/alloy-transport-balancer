@@ -1068,17 +1068,29 @@ impl LoadBalancedTransport {
                     matches!(http_err.status, 413 | 429 | 502 | 503 | 504)
                 }
                 TransportErrorKind::BackendGone => true,
-                TransportErrorKind::Custom(e) => {
-                    let msg = e.to_string();
-                    msg.contains("timed out")
-                        || msg.contains("connection")
-                        || msg.contains("429 Too Many Requests")
-                }
+                TransportErrorKind::Custom(e) => Self::chain_is_transient(e.as_ref()),
                 _ => false,
             }
         } else {
             false
         }
+    }
+
+    /// Walks the `source()` chain: reqwest reports only "error sending request" on top, the cause sits below.
+    fn chain_is_transient(err: &(dyn std::error::Error + 'static)) -> bool {
+        const MARKERS: [&str; 7] = [
+            "error sending request",
+            "timed out",
+            "connection",
+            "reset",
+            "broken pipe",
+            "unexpected eof",
+            "429 Too Many Requests",
+        ];
+        std::iter::successors(Some(err), |e| e.source()).any(|e| {
+            let msg = e.to_string();
+            MARKERS.iter().any(|m| msg.contains(m))
+        })
     }
 
     /// Returns `true` if the error is specifically a 429 rate-limit response.
@@ -2127,6 +2139,46 @@ mod tests {
     fn retryable_connection_error() {
         let err = TransportErrorKind::custom_str("connection refused");
         assert!(LoadBalancedTransport::is_retryable(&err));
+    }
+
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Self>>);
+
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    #[test]
+    fn retryable_nested_send_error() {
+        let cause = Layer("connection reset by peer", None);
+        let err = TransportErrorKind::custom(Layer(
+            "error sending request for url (x)",
+            Some(Box::new(cause)),
+        ));
+        assert!(LoadBalancedTransport::is_retryable(&err));
+    }
+
+    #[test]
+    fn retryable_cause_only_in_chain() {
+        let err = TransportErrorKind::custom(Layer(
+            "outer",
+            Some(Box::new(Layer("operation timed out", None))),
+        ));
+        assert!(LoadBalancedTransport::is_retryable(&err));
+    }
+
+    #[test]
+    fn not_retryable_custom_revert() {
+        let err = TransportErrorKind::custom(Layer("execution reverted", None));
+        assert!(!LoadBalancedTransport::is_retryable(&err));
     }
 
     #[test]
