@@ -12,6 +12,7 @@
 
 use crate::alloy_json_rpc::{Id, RequestPacket, ResponsePacket, SerializedRequest};
 use crate::alloy_transport::{TransportError, TransportErrorKind, TransportFut};
+use crate::redact::without_url;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
@@ -276,7 +277,7 @@ where
                 let mut transport = inner.clone();
                 tokio::spawn(async move {
                     let result = transport.call(RequestPacket::Single(request)).await;
-                    let _ = tx.send(result);
+                    let _ = tx.send(result.map_err(without_url));
                 });
             } else {
                 // Multiple requests — send as Batch with retry for missing responses
@@ -355,7 +356,7 @@ async fn send_batch_with_retry<T>(
                 tokio::spawn(async move {
                     let _permit = permit.acquire().await;
                     let result = transport.call(RequestPacket::Single(request)).await;
-                    let _ = tx.send(result);
+                    let _ = tx.send(result.map_err(without_url));
                 });
             }
             return;
@@ -421,7 +422,7 @@ async fn send_batch_with_retry<T>(
                         tokio::spawn(async move {
                             let _permit = permit.acquire().await;
                             let result = transport.call(RequestPacket::Single(request)).await;
-                            let _ = tx.send(result);
+                            let _ = tx.send(result.map_err(without_url));
                         });
                     }
                     return;
@@ -431,7 +432,7 @@ async fn send_batch_with_retry<T>(
             }
             Err(e) => {
                 // Transport-level failure — all remaining callers get the error.
-                let msg = format!("batch request failed: {e}");
+                let msg = format!("batch request failed: {}", without_url(e));
                 for (_, (_, tx)) in outstanding {
                     let _ = tx.send(Err(TransportErrorKind::custom_str(&msg)));
                 }

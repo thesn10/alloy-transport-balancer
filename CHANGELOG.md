@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `EndpointConfig` is `#[non_exhaustive]`: build it with `EndpointConfig::new`
   and the `with_*` methods instead of a struct literal.
 
+### Security
+
+- Logs and returned errors no longer contain the endpoint URL from a `reqwest`
+  error, and the `Debug` output of `EndpointConfig` shows only the URL's origin,
+  so API keys in the path, query or userinfo are not exposed.
+
 ## [0.3.0] - 2026-09-05
 
 ### Changed

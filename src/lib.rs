@@ -43,6 +43,8 @@ mod batching;
 mod client_pool;
 #[cfg(feature = "balancer")]
 mod compute_units;
+#[cfg(any(feature = "balancer", feature = "batching"))]
+mod redact;
 #[cfg(feature = "balancer")]
 mod request_rate;
 #[cfg(feature = "balancer")]
@@ -354,7 +356,7 @@ impl From<u32> for Weight {
 /// Request-size, in-flight, request-rate, and compute-unit limits let a
 /// heterogeneous provider pool keep a low-throughput fallback available without
 /// sending it work it cannot accept.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[cfg(feature = "balancer")]
 #[non_exhaustive]
 pub struct EndpointConfig {
@@ -379,6 +381,23 @@ pub struct EndpointConfig {
     /// Whether this provider pair is expected to expose a complete Flashblocks
     /// feed and matching preconfirmed state.
     pub flashblocks: bool,
+}
+
+#[cfg(feature = "balancer")]
+impl fmt::Debug for EndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointConfig")
+            .field("id", &self.id)
+            // Path, query and userinfo may hold API keys.
+            .field("url", &self.url.origin().ascii_serialization())
+            .field("weight", &self.weight)
+            .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_in_flight", &self.max_in_flight)
+            .field("max_requests_per_second", &self.max_requests_per_second)
+            .field("compute_unit_budget", &self.compute_unit_budget)
+            .field("flashblocks", &self.flashblocks)
+            .finish()
+    }
 }
 
 #[cfg(feature = "balancer")]
@@ -1270,12 +1289,13 @@ impl Service<RequestPacket> for LoadBalancedTransport {
                                 return Ok(resp);
                             }
                             Err(err) => {
+                                // Classify before redacting: the markers are matched on error text.
                                 let retryable = Self::is_retryable(&err);
+                                let rate_limited = Self::is_rate_limit(&err);
+                                let err = redact::without_url(err);
                                 if !retryable {
                                     return Err(err);
                                 }
-
-                                let rate_limited = Self::is_rate_limit(&err);
 
                                 // Update cross-thread throttle state on 429.
                                 if rate_limited {
@@ -2477,5 +2497,109 @@ mod tests {
         assert_eq!(response.first_error_code(), Some(-32000));
         assert_eq!(recorded_rate_limits(&transport), 0);
         server.join().unwrap();
+    }
+
+    thread_local! {
+        static LOG: std::cell::RefCell<String> = Default::default();
+    }
+
+    struct CaptureLog;
+
+    impl tracing::field::Visit for CaptureLog {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            LOG.with_borrow_mut(|log| *log += &format!("{field}={value:?} "));
+        }
+    }
+
+    impl tracing::Subscriber for CaptureLog {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target().starts_with("alloy_transport_balancer")
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut Self);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A URL with secrets in every place, pointing at a closed local port.
+    fn closed_secret_url() -> Url {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        Url::parse(&format!(
+            "http://secret-user:secret-pass@127.0.0.1:{port}/v2/secret-key?apikey=secret-query"
+        ))
+        .unwrap()
+    }
+
+    fn assert_no_secret(err: &TransportError) {
+        let mut texts = vec![err.to_string(), format!("{err:?}")];
+        let mut source = std::error::Error::source(err);
+        while let Some(cause) = source {
+            texts.extend([cause.to_string(), format!("{cause:?}")]);
+            source = cause.source();
+        }
+        for text in texts {
+            assert!(!text.contains("secret"), "error leaks the URL: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_errors_do_not_leak_the_endpoint_url() {
+        tracing::subscriber::set_global_default(CaptureLog).unwrap();
+        let mut transport = LoadBalancedTransport::builder(vec![(closed_secret_url(), Weight(1))])
+            .config(BalancerConfig {
+                max_retry_rounds: 0,
+                ..Default::default()
+            })
+            .build();
+
+        let err = transport
+            .call(RequestPacket::Single(rpc_call("eth_blockNumber", 50)))
+            .await
+            .unwrap_err();
+
+        let log = LOG.take();
+        assert!(log.contains("RPC request failed, failing over: error sending request"));
+        assert!(!log.contains("secret"), "log leaks the URL: {log}");
+        assert_no_secret(&err);
+    }
+
+    #[cfg(feature = "batching")]
+    #[tokio::test]
+    async fn batching_over_http_does_not_leak_the_endpoint_url() {
+        let http = Http::with_client(reqwest::Client::new(), closed_secret_url());
+        let mut transport = BatchingTransport::new(http, BatchingConfig::default());
+
+        let single = transport
+            .call(RequestPacket::Single(rpc_call("eth_blockNumber", 51)))
+            .await
+            .unwrap_err();
+        let batch = transport
+            .call(RequestPacket::Batch(vec![
+                rpc_call("eth_blockNumber", 52),
+                rpc_call("eth_chainId", 53),
+            ]))
+            .await
+            .unwrap_err();
+
+        assert_no_secret(&single);
+        assert_no_secret(&batch);
+    }
+
+    #[test]
+    fn endpoint_config_debug_hides_the_url_secrets() {
+        let debug = format!("{:?}", EndpointConfig::new(closed_secret_url(), Weight(1)));
+
+        assert!(debug.contains("http://127.0.0.1:"), "{debug}");
+        assert!(!debug.contains("secret"), "Debug leaks the URL: {debug}");
     }
 }
